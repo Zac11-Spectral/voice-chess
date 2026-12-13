@@ -11,10 +11,21 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Download Whisper (iPhone framework + speech model)
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           mkdir -p Frameworks
-          curl -fsSL -o wx.zip https://github.com/ggml-org/whisper.cpp/releases/download/v1.9.6/whisper-v1.9.6-xcframework.zip
-          unzip -q wx.zip -d wx
+          URL=$(curl -fsSL -H "Authorization: Bearer $GH_TOKEN" "https://api.github.com/repos/ggml-org/whisper.cpp/releases?per_page=20" \
+            | jq -r '[.[].assets[] | select(.name | test("xcframework.*\\.zip$"))][0].browser_download_url')
+          echo "framework: $URL"
+          if [ -n "$URL" ] && [ "$URL" != "null" ]; then
+            curl -fsSL -o wx.zip "$URL" && unzip -q wx.zip -d wx
+          else
+            echo "No prebuilt framework found: building it from source"
+            git clone --depth 1 https://github.com/ggml-org/whisper.cpp wsrc
+            (cd wsrc && ./build-xcframework.sh)
+            mkdir -p wx && cp -R wsrc/build-apple/whisper.xcframework wx/
+          fi
           XC=$(find wx -maxdepth 4 -type d -name 'whisper.xcframework' | head -1)
           echo "xcframework: $XC"; ls "$XC"
           cp -R "$XC" Frameworks/
