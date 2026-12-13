@@ -1,7 +1,9 @@
 # Voice Chess — iPhone app
 
 Blindfold chess against Stockfish. Say your move ("e2 e4", "knight f3", "castle kingside"),
-the phone answers out loud. Uses Apple's own speech recognition and voices.
+the phone answers out loud.
+
+Speech is understood on the phone by **Whisper** (OpenAI's model, run by whisper.cpp, offline), with Apple's recognizer as a second opinion. A matcher then picks the closest *legal* move to what was heard, and asks "Did you mean…?" when unsure. The app is about 250 MB because of the speech model.
 
 ## 1. Get the .ipa (free, no Mac needed)
 
@@ -33,7 +35,8 @@ With a free Apple ID the app stops opening after **7 days**: plug in and press S
 Sideloadly again (your settings stay). A paid Apple Developer account ($99/yr) makes it last a year.
 
 ## Files
-- `Sources/App.swift` — the native app: web view + Apple speech in/out
+- `Sources/App.swift` — the native app: web view, voice detection, speech in/out
+- `Sources/Whisper.swift` — on-device Whisper transcription
 - `Resources/index.html` — the game (chess rules, Stockfish 10, move parser)
 - `Resources/shim.js` — connects the game to Apple's speech
 - `project.yml` — project definition (XcodeGen)

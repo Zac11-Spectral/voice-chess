@@ -40,16 +40,30 @@ final class ChessViewController: UIViewController, WKScriptMessageHandler, AVSpe
     private let synth = AVSpeechSynthesizer()
     private var utteranceIds: [ObjectIdentifier: String] = [:]
 
-    // speech in
+    // speech in: own voice detection + Whisper on the phone, Apple's recognizer as a second opinion
     private let audioEngine = AVAudioEngine()
-    private var recognizer: SFSpeechRecognizer?
-    private var request: SFSpeechAudioBufferRecognitionRequest?
-    private var task: SFSpeechRecognitionTask?
+    private let whisper = WhisperEngine()
     private var recId: String?
-    private var lastAlts: [String] = []
-    private var silenceTimer: Timer?
-    private var capTimer: Timer?
-    private var finalTimer: Timer?
+    private var collecting = false
+    private var lang = "en-US"
+    private var prompt = ""
+    private var converter: AVAudioConverter?
+    private let outFormat = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 16000, channels: 1, interleaved: false)!
+    private var preRoll: [Float] = []
+    private var samples: [Float] = []
+    private var inSpeech = false
+    private var noise: Float = 0
+    private var threshold: Float = 0.02
+    private var loudChunks = 0
+    private var quiet: Double = 0
+    private var heardTime: Double = 0
+    private var waitTime: Double = 0
+    // Apple
+    private var sfRecognizer: SFSpeechRecognizer?
+    private var sfRequest: SFSpeechAudioBufferRecognitionRequest?
+    private var sfTask: SFSpeechRecognitionTask?
+    private var appleAlts: [String] = []
+    private var appleFinal = false
 
     override var preferredStatusBarStyle: UIStatusBarStyle { .lightContent }
 
@@ -79,6 +93,10 @@ final class ChessViewController: UIViewController, WKScriptMessageHandler, AVSpe
         web.scrollView.contentInsetAdjustmentBehavior = .never
         view.addSubview(web)
 
+        if let model = Bundle.main.path(forResource: "ggml-small-q5_1", ofType: "bin") {
+            whisper.load(path: model) { ok in NSLog("Whisper model loaded: \(ok)") }
+        }
+
         if let url = Bundle.main.url(forResource: "index", withExtension: "html") {
             web.loadFileURL(url, allowingReadAccessTo: url.deletingLastPathComponent())
         }
@@ -102,11 +120,11 @@ final class ChessViewController: UIViewController, WKScriptMessageHandler, AVSpe
         case "listen":
             let lang = m["lang"] as? String ?? "en-US"
             let hints = m["hints"] as? [String] ?? []
-            startListening(id: id, lang: lang, hints: hints)
+            startListening(id: id, lang: lang, hints: hints, prompt: m["prompt"] as? String ?? "")
         case "stop":
-            if id == recId { request?.endAudio(); armFinalFallback(id) }
+            if id == recId && collecting { endOfSpeech(id) }
         case "abort":
-            if id == recId { teardownRecognition(); recId = nil }
+            if id == recId { stopAudio(); recId = nil }
         case "speak":
             speak(id: id, text: m["text"] as? String ?? "", lang: m["lang"] as? String ?? "en-US",
                   rate: (m["rate"] as? Double) ?? 1.0)
@@ -127,12 +145,15 @@ final class ChessViewController: UIViewController, WKScriptMessageHandler, AVSpe
 
     // MARK: - permissions
 
+    private func micAllowed() -> Bool {
+        if #available(iOS 17.0, *) { return AVAudioApplication.shared.recordPermission == .granted }
+        return AVAudioSession.sharedInstance().recordPermission == .granted
+    }
+
     private func requestPermissions(_ done: @escaping (Bool) -> Void) {
-        SFSpeechRecognizer.requestAuthorization { status in
-            let speechOK = status == .authorized
-            let finish: (Bool) -> Void = { micOK in
-                DispatchQueue.main.async { done(speechOK && micOK) }
-            }
+        // The microphone is required. Apple's recognizer is only a second opinion, so it is optional.
+        SFSpeechRecognizer.requestAuthorization { _ in
+            let finish: (Bool) -> Void = { ok in DispatchQueue.main.async { done(ok) } }
             if #available(iOS 17.0, *) {
                 AVAudioApplication.requestRecordPermission { finish($0) }
             } else {
@@ -141,7 +162,7 @@ final class ChessViewController: UIViewController, WKScriptMessageHandler, AVSpe
         }
     }
 
-    // MARK: - speech recognition
+    // MARK: - listening
 
     private func recEvent(_ id: String, _ ev: String, _ extra: [String: Any] = [:]) {
         var o: [String: Any] = ["kind": "rec", "id": id, "ev": ev]
@@ -149,106 +170,164 @@ final class ChessViewController: UIViewController, WKScriptMessageHandler, AVSpe
         send(o)
     }
 
-    private func startListening(id: String, lang: String, hints: [String]) {
-        teardownRecognition()
-        recId = id
-        lastAlts = []
+    private func fail(_ id: String, _ error: String) {
+        stopAudio(); recId = nil
+        recEvent(id, "error", ["error": error]); recEvent(id, "end")
+    }
 
-        if SFSpeechRecognizer.authorizationStatus() != .authorized {
-            recEvent(id, "error", ["error": "not-allowed"]); recEvent(id, "end"); recId = nil; return
-        }
-        guard let rec = SFSpeechRecognizer(locale: Locale(identifier: lang)) ?? SFSpeechRecognizer(),
-              rec.isAvailable else {
-            recEvent(id, "error", ["error": "network"]); recEvent(id, "end"); recId = nil; return
-        }
-        recognizer = rec
+    private func startListening(id: String, lang: String, hints: [String], prompt: String) {
+        stopAudio()
+        recId = id
+        self.lang = lang
+        self.prompt = prompt
+        guard micAllowed() else { fail(id, "not-allowed"); return }
+        if !whisper.ready && SFSpeechRecognizer.authorizationStatus() != .authorized { fail(id, "network"); return }
+
+        preRoll = []; samples = []; inSpeech = false; noise = 0; threshold = 0.02
+        loudChunks = 0; quiet = 0; heardTime = 0; waitTime = 0
+        appleAlts = []; appleFinal = false
 
         configureAudioSession()
-        let req = SFSpeechAudioBufferRecognitionRequest()
-        req.shouldReportPartialResults = true
-        req.contextualStrings = Array(hints.prefix(100))
-        request = req
-
         let input = audioEngine.inputNode
-        let fmt = input.outputFormat(forBus: 0)
-        guard fmt.sampleRate > 0 else {
-            recEvent(id, "error", ["error": "audio-capture"]); recEvent(id, "end"); recId = nil; return
+        let inFormat = input.outputFormat(forBus: 0)
+        guard inFormat.sampleRate > 0, let conv = AVAudioConverter(from: inFormat, to: outFormat) else {
+            fail(id, "audio-capture"); return
         }
+        converter = conv
+
+        // Apple's recognizer listens to the same audio, in parallel
+        if SFSpeechRecognizer.authorizationStatus() == .authorized,
+           let rec = SFSpeechRecognizer(locale: Locale(identifier: lang)), rec.isAvailable {
+            let req = SFSpeechAudioBufferRecognitionRequest()
+            req.shouldReportPartialResults = true
+            req.contextualStrings = Array(hints.prefix(100))
+            sfRecognizer = rec; sfRequest = req
+            sfTask = rec.recognitionTask(with: req) { [weak self] result, _ in
+                guard let r = result else { return }
+                var alts: [String] = []
+                for t in r.transcriptions where !alts.contains(t.formattedString) {
+                    alts.append(t.formattedString); if alts.count >= 5 { break }
+                }
+                let final = r.isFinal
+                DispatchQueue.main.async {
+                    guard let self = self, self.recId == id else { return }
+                    self.appleAlts = alts
+                    if final { self.appleFinal = true }
+                    if self.collecting, let first = alts.first { self.recEvent(id, "partial", ["alts": [first]]) }
+                }
+            }
+        }
+
+        let out = outFormat
         input.removeTap(onBus: 0)
-        input.installTap(onBus: 0, bufferSize: 1024, format: fmt) { [weak req] buffer, _ in
-            req?.append(buffer)
+        input.installTap(onBus: 0, bufferSize: 1024, format: inFormat) { [weak self] buffer, _ in
+            guard let self = self else { return }
+            self.sfRequest?.append(buffer)
+            let cap = AVAudioFrameCount(Double(buffer.frameLength) * 16000 / inFormat.sampleRate + 64)
+            guard let pcm = AVAudioPCMBuffer(pcmFormat: out, frameCapacity: cap) else { return }
+            var fed = false
+            var err: NSError?
+            conv.convert(to: pcm, error: &err) { _, status in
+                if fed { status.pointee = .noDataNow; return nil }
+                fed = true; status.pointee = .haveData; return buffer
+            }
+            guard err == nil, let ch = pcm.floatChannelData, pcm.frameLength > 0 else { return }
+            let chunk = Array(UnsafeBufferPointer(start: ch[0], count: Int(pcm.frameLength)))
+            DispatchQueue.main.async { self.onChunk(id, chunk) }
         }
         audioEngine.prepare()
-        do { try audioEngine.start() } catch {
-            input.removeTap(onBus: 0)
-            recEvent(id, "error", ["error": "audio-capture"]); recEvent(id, "end"); recId = nil; return
-        }
+        do { try audioEngine.start() } catch { fail(id, "audio-capture"); return }
+        collecting = true
         recEvent(id, "start")
-
-        task = rec.recognitionTask(with: req) { [weak self] result, error in
-            DispatchQueue.main.async { self?.handle(id: id, result: result, error: error) }
-        }
-        // hard cap so a silent room doesn't keep one session open forever
-        capTimer = Timer.scheduledTimer(withTimeInterval: 12, repeats: false) { [weak self] _ in
-            guard let self = self, self.recId == id else { return }
-            self.request?.endAudio(); self.armFinalFallback(id)
-        }
     }
 
-    private func handle(id: String, result: SFSpeechRecognitionResult?, error: Error?) {
-        guard id == recId else { return }
-        if let r = result {
-            var alts: [String] = []
-            for t in r.transcriptions where !alts.contains(t.formattedString) {
-                alts.append(t.formattedString)
-                if alts.count >= 6 { break }
+    /// Simple voice-activity detection: wait for speech, then stop after ~0.7 s of quiet.
+    private func onChunk(_ id: String, _ chunk: [Float]) {
+        guard id == recId, collecting, !chunk.isEmpty else { return }
+        var sum: Float = 0
+        for x in chunk { sum += x * x }
+        let rms = sqrt(sum / Float(chunk.count))
+        let dur = Double(chunk.count) / 16000
+
+        if !inSpeech {
+            waitTime += dur
+            preRoll.append(contentsOf: chunk)
+            if preRoll.count > 8000 { preRoll.removeFirst(preRoll.count - 8000) }   // keep 0.5 s before speech
+            noise = noise == 0 ? rms : noise * 0.95 + rms * 0.05
+            threshold = max(0.015, noise * 2.8)
+            loudChunks = rms > threshold ? loudChunks + 1 : 0
+            if loudChunks >= 2 && waitTime > 0.15 {
+                inSpeech = true
+                samples = preRoll
+                recEvent(id, "partial", ["alts": ["…"]])
+            } else if waitTime > 20 {
+                // nobody spoke: close quietly, the page reopens the mic
+                stopAudio(); recId = nil; recEvent(id, "end")
             }
-            if r.isFinal { finish(id, alts); return }
-            lastAlts = alts
-            if let first = alts.first { recEvent(id, "partial", ["alts": [first]]) }
-            // the move is over once you've been quiet for a moment
-            silenceTimer?.invalidate()
-            silenceTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: false) { [weak self] _ in
-                guard let self = self, self.recId == id else { return }
-                self.request?.endAudio(); self.armFinalFallback(id)
+            return
+        }
+        samples.append(contentsOf: chunk)
+        heardTime += dur
+        quiet = rms < threshold * 0.8 ? quiet + dur : 0
+        if quiet >= 0.7 || heardTime >= 8 { endOfSpeech(id) }
+    }
+
+    private func endOfSpeech(_ id: String) {
+        guard collecting else { return }
+        collecting = false
+        let audio = samples
+        stopCapture()
+        sfRequest?.endAudio()
+
+        let short = String(lang.prefix(2)).lowercased()
+        let wlang = short == "fr" ? "fr" : "en"
+        if whisper.ready && audio.count > 4000 {
+            whisper.transcribe(audio, language: wlang, prompt: prompt) { [weak self] text in
+                self?.collect(id, whisperText: text, wait: 0.5)
+            }
+        } else {
+            collect(id, whisperText: "", wait: 1.5)
+        }
+    }
+
+    /// Merge Whisper's answer with Apple's (waiting a little for Apple's final result).
+    private func collect(_ id: String, whisperText: String, wait: Double) {
+        guard id == recId else { return }
+        let deadline = Date().addingTimeInterval(wait)
+        func check() {
+            guard id == self.recId else { return }
+            if self.appleFinal || Date() >= deadline || self.sfTask == nil {
+                var alts: [String] = []
+                if !whisperText.isEmpty { alts.append(whisperText) }
+                for a in self.appleAlts where !alts.contains(a) { alts.append(a) }
+                self.stopAudio(); self.recId = nil
+                if !alts.isEmpty { self.recEvent(id, "final", ["alts": Array(alts.prefix(6))]) }
+                self.recEvent(id, "end")
+            } else {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { check() }
             }
         }
-        if error != nil { finish(id, lastAlts) }
+        check()
     }
 
-    /// If Apple's final result never arrives, use the last partial result.
-    private func armFinalFallback(_ id: String) {
-        finalTimer?.invalidate()
-        finalTimer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: false) { [weak self] _ in
-            guard let self = self, self.recId == id else { return }
-            self.finish(id, self.lastAlts)
-        }
-    }
-
-    private func finish(_ id: String, _ alts: [String]) {
-        guard id == recId else { return }
-        teardownRecognition()
-        recId = nil
-        if !alts.isEmpty { recEvent(id, "final", ["alts": alts]) }
-        recEvent(id, "end")
-    }
-
-    private func teardownRecognition() {
-        silenceTimer?.invalidate(); silenceTimer = nil
-        capTimer?.invalidate(); capTimer = nil
-        finalTimer?.invalidate(); finalTimer = nil
+    private func stopCapture() {
         if audioEngine.isRunning { audioEngine.stop() }
         audioEngine.inputNode.removeTap(onBus: 0)
-        request?.endAudio()
-        task?.cancel()
-        task = nil
-        request = nil
+    }
+
+    private func stopAudio() {
+        collecting = false
+        stopCapture()
+        sfRequest?.endAudio()
+        sfTask?.cancel()
+        sfTask = nil
+        sfRequest = nil
     }
 
     // MARK: - speech synthesis
 
     private func speak(id: String, text: String, lang: String, rate: Double) {
-        if recId != nil { teardownRecognition(); recId = nil }
+        if recId != nil { stopAudio(); recId = nil }
         configureAudioSession()
         let u = AVSpeechUtterance(string: text)
         u.voice = AVSpeechSynthesisVoice(language: lang) ?? AVSpeechSynthesisVoice(language: String(lang.prefix(2)))

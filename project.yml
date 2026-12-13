@@ -15,6 +15,9 @@ targets:
   VoiceChess:
     type: application
     platform: iOS
+    dependencies:
+      - framework: Frameworks/whisper.xcframework
+        embed: true
     sources:
       - path: Sources
       - path: Resources

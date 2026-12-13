@@ -1,0 +1,8 @@
+Frameworks/
+Resources/ggml-*.bin
+build/
+Payload/
+*.ipa
+wx/
+wx.zip
+VoiceChess.xcodeproj/

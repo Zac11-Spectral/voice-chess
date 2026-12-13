@@ -3734,6 +3734,130 @@ const VoiceParser = (function () {
     return { status: 'none', text: s };
   }
 
+
+  /* ---------- fuzzy matching against the legal moves ----------
+     When the exact parser fails, compare what was heard with every way each LEGAL move
+     can be said, and pick the closest. Only legal moves can win, so a misheard letter
+     ("death three" -> d3, "be four" -> b4, "night" -> knight) still lands on a real move. */
+  const FZ_CASTLE = new Set(['castle', 'castles', 'castled', 'castling', 'castel', 'cassel', 'roque', 'roquer', 'roc', 'rock']);
+  const FZ_KS = new Set(['kingside', 'short', 'petit', 'small', 'little']);
+  const FZ_QS = new Set(['queenside', 'long', 'grand', 'big']);
+  const SOUND_FILE = { // first sounds that speech engines confuse with file letters
+    bee: 'b', be: 'b', bea: 'b', bi: 'b', d: 'd', dee: 'd', the: 'd', death: 'd', deep: 'd', di: 'd', day: 'd',
+    see: 'c', sea: 'c', she: 'c', si: 'c', say: 'c', e: 'e', he: 'e', ee: 'e', eat: 'e', easy: 'e', each: 'e', it: 'e',
+    if: 'f', off: 'f', of: 'f', after: 'f', half: 'f', laugh: 'f', jay: 'g', gee: 'g', ji: 'g', g: 'g', age: 'h', each2: 'h', ash: 'h', hey: 'a', ay: 'a', aye: 'a'
+  };
+  const SOUND_RANK = { won: '1', one: '1', want: '1', wan: '1', tu: '2', tooth: '2', true: '2', tree: '3', free: '3', tri: '3',
+    for: '4', fore: '4', far: '4', fork: '4', fight: '5', fife: '5', fives: '5', sex: '6', sick: '6', sax: '6', heaven: '7',
+    eat: '8', ate: '8', hate: '8', wheat: '8' };
+
+  function fzTokens(text) {
+    const out = [];
+    for (const w of norm(text).split(' ').filter(Boolean)) {
+      if (FZ_CASTLE.has(w)) out.push({ k: 'C' });
+      else if (FZ_KS.has(w)) out.push({ k: 'KS' });
+      else if (FZ_QS.has(w)) out.push({ k: 'QS' });
+      else if (w === 'to' || w === 'too') out.push({ k: 'TO' });
+      else if (/^[1-8]$/.test(w)) out.push({ k: 'r', v: w });
+      else if (w === 'for' || w === 'four') out.push({ k: 'r', v: '4' });
+      else if (w === 'the' || w === 'he') out.push({ k: 'u', v: w });
+      else if (RANK_WORDS[w] || w === 'two') out.push({ k: 'r', v: String(RANK_WORDS[w] || 2) });
+      else if (PIECE_WORDS[w]) out.push({ k: 'p', v: PIECE_WORDS[w] });
+      else if (CAPTURE_WORDS.has(w)) out.push({ k: 'x' });
+      else if (FILE_WORDS[w] || /^[a-h]$/.test(w)) out.push({ k: 'f', v: FILE_WORDS[w] || w });
+      else if (/^[a-h1-8x]+$/.test(w) && /[1-8]/.test(w)) {
+        for (const c of w) out.push(c === 'x' ? { k: 'x' } : /[a-h]/.test(c) ? { k: 'f', v: c } : { k: 'r', v: c });
+      } else if (/^[nbrqk][a-h1-8x]+$/.test(w) && /[1-8]/.test(w)) {
+        out.push({ k: 'p', v: w[0].toUpperCase() });
+        for (const c of w.slice(1)) out.push(c === 'x' ? { k: 'x' } : /[a-h]/.test(c) ? { k: 'f', v: c } : { k: 'r', v: c });
+      } else if (/^[a-h][1-8](st|nd|rd|th)?$/.test(w)) { out.push({ k: 'f', v: w[0] }); out.push({ k: 'r', v: w[1] }); }
+      else if (SKIP_WORDS.has(w) || w === 'side' || w === 'cote') { /* filler */ }
+      else out.push({ k: 'u', v: w });
+    }
+    return out;
+  }
+
+  const CONF_FILES = [['b', 'd', 'e', 'g', 'c'], ['a', 'h'], ['f', 's']];
+  const CONF_RANKS = [['2', '3'], ['4', '5'], ['1', '7'], ['6', '8']];
+  const same = (groups, a, b) => groups.some(g => g.includes(a) && g.includes(b));
+  function subCost(t, c) {
+    if (t.k === 'TO') return c.k === 'r' && c.v === '2' ? 0.25 : 1;
+    if (t.k === 'u') {
+      if (c.k === 'f') { const sf = SOUND_FILE[t.v]; if (sf === c.v) return 0.3; return t.v[0] === c.v ? 0.45 : 1; }
+      if (c.k === 'r') return SOUND_RANK[t.v] === c.v ? 0.3 : 1;
+      if (c.k === 'p') return 1;
+      return 1;
+    }
+    if (t.k !== c.k) return 1;
+    if (t.k === 'f') return t.v === c.v ? 0 : same(CONF_FILES, t.v, c.v) ? 0.45 : 0.85;
+    if (t.k === 'r') return t.v === c.v ? 0 : same(CONF_RANKS, t.v, c.v) ? 0.55 : 0.9;
+    if (t.k === 'p') return t.v === c.v ? 0 : 0.9;
+    return 0; // x, C, KS, QS
+  }
+  const delCost = t => t.k === 'u' ? 0.35 : t.k === 'TO' ? 0.15 : t.k === 'x' ? 0.3 : 0.7;   // heard but not in candidate
+  const insCost = c => c.k === 'x' ? 0.3 : c.k === 'p' ? 0.6 : 1;                            // in candidate but not heard
+
+  function editCost(T, C) {
+    const n = T.length, m = C.length, d = [];
+    for (let i = 0; i <= n; i++) { d.push(new Array(m + 1).fill(0)); }
+    for (let i = 1; i <= n; i++) d[i][0] = d[i - 1][0] + delCost(T[i - 1]);
+    for (let j = 1; j <= m; j++) d[0][j] = d[0][j - 1] + insCost(C[j - 1]);
+    for (let i = 1; i <= n; i++) for (let j = 1; j <= m; j++) {
+      d[i][j] = Math.min(d[i - 1][j] + delCost(T[i - 1]), d[i][j - 1] + insCost(C[j - 1]), d[i - 1][j - 1] + subCost(T[i - 1], C[j - 1]));
+    }
+    return d[n][m];
+  }
+
+  const sq = s => [{ k: 'f', v: s[0] }, { k: 'r', v: s[1] }];
+  function candidates(m, castleCount) {
+    const P = { k: 'p', v: m.piece.toUpperCase() }, X = { k: 'x' }, from = sq(m.from), to = sq(m.to), out = [];
+    if (m.flags.includes('k') || m.flags.includes('q')) {
+      out.push([{ k: 'C' }, { k: m.flags.includes('k') ? 'KS' : 'QS' }]);
+      out.push([{ k: 'C' }, { k: 'p', v: m.flags.includes('k') ? 'K' : 'Q' }]);
+      if (castleCount === 1) out.push([{ k: 'C' }]);
+      out.push([...from, ...to]);
+      return out;
+    }
+    if (m.piece === 'p') {
+      if (m.captured) out.push([{ k: 'f', v: m.from[0] }, X, ...to], [{ k: 'f', v: m.from[0] }, ...to], [X, ...to], [...from, X, ...to], [P, X, ...to]);
+      else out.push([...to], [P, ...to]);
+      out.push([...from, ...to], [P, ...from, ...to]);
+    } else {
+      out.push([P, ...to], [P, ...from, ...to], [...from, ...to]);
+      if (m.captured) out.push([P, X, ...to], [P, X, { k: 'p', v: m.captured.toUpperCase() }]);
+      const dis = m.san.match(/^[NBRQK]([a-h]?[1-8]?)x?[a-h][1-8]/);
+      if (dis && dis[1]) out.push([P, ...dis[1].split('').map(c => /[a-h]/.test(c) ? { k: 'f', v: c } : { k: 'r', v: c }), ...to]);
+    }
+    if (m.promotion) {
+      const pr = { k: 'p', v: m.promotion.toUpperCase() };
+      const withPromo = out.map(c => c.concat([pr]));
+      if (m.promotion === 'q') return out.concat(withPromo);
+      return withPromo;
+    }
+    return out;
+  }
+
+  /* returns { best:{move,cost}, second, ranked } or null */
+  function fuzzyMove(alts, chess) {
+    const moves = chess.moves({ verbose: true });
+    const castleCount = moves.filter(m => m.flags.includes('k') || m.flags.includes('q')).length;
+    const scored = new Map();
+    alts.forEach((alt, ai) => {
+      const T = fzTokens(alt);
+      if (!T.length || T.every(t => t.k === 'u' || t.k === 'TO')) return;
+      for (const m of moves) {
+        let best = Infinity;
+        for (const C of candidates(m, castleCount)) best = Math.min(best, editCost(T, C) / Math.max(2, C.length));
+        best += ai * 0.03; // small preference for the recognizer's first guess
+        const k = m.from + m.to + (m.promotion || '');
+        if (!scored.has(k) || scored.get(k).cost > best) scored.set(k, { move: m, cost: best });
+      }
+    });
+    if (!scored.size) return null;
+    const ranked = [...scored.values()].sort((a, b) => a.cost - b.cost);
+    return { best: ranked[0], second: ranked[1] || { cost: 9 }, ranked };
+  }
+
   /* ---------- spoken commands ---------- */
   function matchCommand(text) {
     const s = norm(text);
@@ -3758,12 +3882,12 @@ const VoiceParser = (function () {
 
   function matchYesNo(text) {
     const s = norm(text);
-    if (/^(yes|yeah|yep|yup|correct|confirm|confirmed|ok|okay|right|sure|oui|play it)\b/.test(s)) return 'yes';
-    if (/^(no|nope|nah|cancel|wrong|negative|non|never mind)\b/.test(s)) return 'no';
+    if (/^(yes|yeah|yep|yup|ya|correct|confirm|confirmed|ok|okay|right|sure|exactly|oui|ouais|exact|cest ca|vas y|go|play it)\b/.test(s)) return 'yes';
+    if (/^(no|nope|nah|cancel|wrong|negative|non|nan|pas ca|annule|never mind)\b/.test(s)) return 'no';
     return null;
   }
 
-  return { parseMove, matchCommand, matchYesNo, norm };
+  return { parseMove, fuzzyMove, matchCommand, matchYesNo, norm };
 })();
 
 </script>
@@ -3824,7 +3948,7 @@ const TXT = {
         stale: 'Draw by stalemate.', rep: 'Draw by repetition.', insuf: 'Draw, insufficient material.', fifty: 'Draw by the fifty move rule.',
         resigned: 'You resigned. Good game.', hint: 'My suggestion:', yours: 'Your pieces', mine: 'My pieces', white: 'White', black: 'Black',
         micOff: 'Microphone off. Tap the microphone or press space to turn it back on.', shown: 'Board shown.', hidden: 'Board hidden.',
-        noRepeat: "I haven't moved yet.", over: 'The game is over. Say new game to play again.', notYet: 'Wait for my move.',
+        noRepeat: "I haven't moved yet.", didYouMean: 'Did you mean', over: 'The game is over. Say new game to play again.', notYet: 'Wait for my move.',
         thinking: 'Thinking…', loading: 'Loading the chess engine…', help: 'You can say: undo, repeat, board, moves, hint, show board, hide board, new game, resign, or stop listening. Or just say a move.',
         plural: 's' },
   fr: { to: 'vers', takes: 'prend', on: 'en', promotes: 'promeut en', ck: 'petit roque', cq: 'grand roque', check: 'échec', mate: 'échec et mat', ep: 'en passant', from: 'de',
@@ -3835,7 +3959,7 @@ const TXT = {
         stale: 'Nulle par pat.', rep: 'Nulle par répétition.', insuf: 'Nulle, matériel insuffisant.', fifty: 'Nulle, règle des cinquante coups.',
         resigned: 'Vous abandonnez. Bonne partie.', hint: 'Ma suggestion :', yours: 'Vos pièces', mine: 'Mes pièces', white: 'Blancs', black: 'Noirs',
         micOff: 'Micro coupé. Touchez le micro ou appuyez sur espace.', shown: 'Échiquier affiché.', hidden: 'Échiquier caché.',
-        noRepeat: "Je n'ai pas encore joué.", over: 'La partie est terminée. Dites nouvelle partie.', notYet: 'Attendez mon coup.',
+        noRepeat: "Je n'ai pas encore joué.", didYouMean: 'Vouliez-vous dire', over: 'La partie est terminée. Dites nouvelle partie.', notYet: 'Attendez mon coup.',
         thinking: 'Je réfléchis…', loading: 'Chargement du moteur…', help: 'Vous pouvez dire : annuler, répète, échiquier, coups, conseil, nouvelle partie, abandon, ou arrête. Ou simplement un coup.',
         plural: '' }
 };
@@ -4236,6 +4360,16 @@ async function onUtterance(alts) {
         await say(`${describe(good)}? ${t('yesno')}`); return;
       }
       await playPlayerMove(good); return;
+    }
+    // not an exact match: find the closest LEGAL move to what was heard
+    const fz = VoiceParser.fuzzyMove(alts, chess);
+    if (fz && !amb) {
+      const margin = fz.second.cost - fz.best.cost;
+      if (fz.best.cost <= 0.35 && margin >= 0.12 && !ill && !S.confirm) { await playPlayerMove(fz.best.move); return; }
+      if (fz.best.cost <= 0.65) {
+        pending = fz.best.move; state = 'confirming'; needBeep = true;
+        await say(`${t('didYouMean')} ${describe(fz.best.move)}? ${t('yesno')}`); return;
+      }
     }
     needBeep = true;
     if (amb) { await say(`${t('which')} ${listOptions(amb.moves)}. ${t('sayFull')} ${isFr() ? 'cavalier b 1 vers d 2' : 'knight b 1 to d 2'}.`); return; }

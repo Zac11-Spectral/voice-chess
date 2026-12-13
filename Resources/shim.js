@@ -24,10 +24,19 @@
     this.onstart = this.onresult = this.onerror = this.onend = null;
     this._id = null;
   }
+  // Whisper reads this before listening: it makes chess words and the moves legal right now more likely
+  function buildPrompt(lang) {
+    var legal = '';
+    try { if (window.VC && window.VC.chess) legal = window.VC.chess.moves().slice(0, 45).join(', '); } catch (e) {}
+    if (String(lang).slice(0, 2) === 'fr')
+      return "Partie d'échecs à l'aveugle. Je dis mon coup : e2 e4, cavalier f3, fou prend c6, dame d1 h5, petit roque, grand roque, annuler, répète." + (legal ? ' Coups possibles : ' + legal + '.' : '');
+    return 'Blindfold chess. I say my move: e2 e4, knight f3, bishop takes c6, queen d1 to h5, castle kingside, castle queenside, undo, repeat.' + (legal ? ' Legal moves: ' + legal + '.' : '');
+  }
+
   NativeRecognition.prototype.start = function () {
     this._id = 'r' + (++seq);
     recs[this._id] = this;
-    post({ type: 'listen', id: this._id, lang: this.lang, hints: HINTS });
+    post({ type: 'listen', id: this._id, lang: this.lang, hints: HINTS, prompt: buildPrompt(this.lang) });
   };
   NativeRecognition.prototype.stop = function () { if (this._id) post({ type: 'stop', id: this._id }); };
   NativeRecognition.prototype.abort = function () {

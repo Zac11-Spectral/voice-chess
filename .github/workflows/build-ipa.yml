@@ -10,6 +10,17 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Download Whisper (iPhone framework + speech model)
+        run: |
+          mkdir -p Frameworks
+          curl -fsSL -o wx.zip https://github.com/ggml-org/whisper.cpp/releases/download/v1.9.6/whisper-v1.9.6-xcframework.zip
+          unzip -q wx.zip -d wx
+          XC=$(find wx -maxdepth 4 -type d -name 'whisper.xcframework' | head -1)
+          echo "xcframework: $XC"; ls "$XC"
+          cp -R "$XC" Frameworks/
+          curl -fsSL -o Resources/ggml-small-q5_1.bin https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small-q5_1.bin
+          ls -lh Resources/ggml-small-q5_1.bin
+
       - name: Install XcodeGen
         run: brew install xcodegen
 
